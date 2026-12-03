@@ -16,7 +16,7 @@ Patches for [ggml](https://github.com/ggml-org/ggml) Vulkan backend adding suppo
 ## Applying
 
 This is a set of [git-format-patch](https://git-scm.com/docs/git-format-patch)
-patches against a ggml checkout. From a ggml repository:
+patches against a llama.cpp checkout (which vendors ggml). From a llama.cpp repository:
 
 ```sh
 git am /path/to/Xe1_ggml_patches/000*.patch
