@@ -1,0 +1,122 @@
+From a67b98113fc4d33ee49d425c0108acd6a9a7aa27 Mon Sep 17 00:00:00 2001
+From: Akarshan Biswas <akarshan.biswas@gmail.com>
+Date: Wed, 2 Dec 2026 10:13:35 +0530
+Subject: [PATCH 09/11] llama : deduplicate physical experts in moe cache for
+ looped layers
+
+---
+ src/llama-moe-cache.cpp | 66 ++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 55 insertions(+), 11 deletions(-)
+
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index c264bcdda..177998697 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -432,12 +432,20 @@ struct llama_moe_cache::impl {
+         }
+ 
+         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
++        // looped architectures share physical expert tensors across virtual layers; deduplicate them so slots and LRU are shared
++        std::unordered_map<const ggml_tensor *, int32_t> phys_of;
++        std::vector<std::pair<int32_t, int32_t>> aliases;
+         for (size_t il = 0; il < model.layers.size(); ++il) {
+             std::vector<llama_moe_cache_scales> scales;
+             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                 continue;
+             }
++            const auto it_phys = phys_of.find(experts[0]);
++            if (it_phys != phys_of.end()) {
++                aliases.emplace_back((int32_t) il, it_phys->second);
++                continue;
++            }
+             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });
+             size_t n_scalar = 0;
+             for (size_t ip = 0; ip < experts.size(); ++ip) {
+@@ -459,6 +467,7 @@ struct llama_moe_cache::impl {
+             if (it_dev == devices.end()) {
+                 continue;
+             }
++            phys_of[experts[0]] = (int32_t) il;
+             const int32_t id = (int32_t) (it_dev - devices.begin());
+             auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.id == id && llama_moe_cache_same_layout(g.ref, experts) && g.scale_rows == scale_rows; });
+             if (it == groups.end()) {
+@@ -644,21 +653,51 @@ struct llama_moe_cache::impl {
+                     }
+                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
+                 }
+-                l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+-                ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
+-                layer_of[l.slot_map] = { il, false };
+-                buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
+-                if (n_zero > 0) {
+-                    l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+-                    ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
+-                    layer_of[l.slot_map_cpu] = { il, true };
+-                    buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
++            }
++            devices[g.id].buf_size += alloc_size(g, g.n_slots);
++        }
++
++        // allocate a distinct slot_map per virtual layer so ggml_backend_sched calls copy_callback on every loop pass,
++        // while mapping all passes of a physical layer to the same phys_il in layer_of and g.lru
++        std::vector<int32_t> slot_layers;
++        for (size_t ig = 0; ig < groups.size(); ++ig) {
++            if (groups[ig].n_slots > 0) {
++                for (int32_t il : groups[ig].layers) {
++                    slot_layers.push_back(il);
++                }
++            }
++        }
++        for (const auto & [il, phys_il] : aliases) {
++            if (layers[phys_il].ig >= 0 && ggml_backend_get_device(backend(phys_il)) == model.dev_layer(il)) {
++                layers[il].ig = layers[phys_il].ig;
++                slot_layers.push_back(il);
++            }
++        }
++
++        // re-create ctx_host with enough tensors for all physical + alias virtual layers
++        const size_t n_host_per_layer = n_zero > 0 ? 3 : 1;
++        ctx_host = init_ctx(slot_layers.size() * n_host_per_layer);
++        for (int32_t il : slot_layers) {
++            const group & g = groups[layers[il].ig];
++            const int32_t phys_il = phys_of[llama_moe_cache_layer_experts(model.layers[il])[0]];
++            layer & l = layers[il];
++            l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
++            ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
++            layer_of[l.slot_map] = { phys_il, false };
++            buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
++            if (n_zero > 0) {
++                l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
++                ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
++                layer_of[l.slot_map_cpu] = { phys_il, true };
++                buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
++                if (il == phys_il) {
+                     l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                     ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
+                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
++                } else {
++                    l.cpu_map = layers[phys_il].cpu_map;
+                 }
+             }
+-            devices[g.id].buf_size += alloc_size(g, g.n_slots);
+         }
+ 
+         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
+@@ -1044,7 +1083,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
+     g.cb(slots, "ffn_moe_slots", il);
+ 
+-    pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
++    const int32_t n_used = (int32_t) selected_experts->ne[0];
++    pimpl->layers[il].n_used = n_used;
++    const auto it_layer = pimpl->layer_of.find(pimpl->layers[il].slot_map);
++    if (it_layer != pimpl->layer_of.end()) {
++        pimpl->layers[it_layer->second.first].n_used = n_used;
++    }
+ 
+     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
+     ggml_build_forward_expand(g.gf, slots);
+-- 
+2.56.1
+

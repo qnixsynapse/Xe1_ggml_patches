@@ -1,0 +1,156 @@
+From 4c155c86b3fee3d371b80fab5ad8e09f6cdb07e7 Mon Sep 17 00:00:00 2001
+From: Akarshan Biswas <akarshan.biswas@gmail.com>
+Date: Sun, 15 Nov 2026 21:39:04 +0530
+Subject: [PATCH 04/11] args: add --check-nan option to detect nans
+
+---
+ common/arg.cpp                  |  8 ++++++
+ common/common.h                 |  1 +
+ tools/completion/completion.cpp | 13 +++++++++
+ tools/server/server-context.cpp | 47 +++++++++++++++++++++++++++++++++
+ 4 files changed, 69 insertions(+)
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 7b9db4263..78947c81c 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2939,6 +2939,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.check_tensors = true;
+         }
+     ));
++    add_opt(common_arg(
++        {"--check-nan"},
++        {"--no-check-nan"},
++        string_format("check for NaN/Inf in logits and error out if detected (default: %s)", params.check_nan ? "enabled" : "disabled"),
++        [](common_params & params, bool value) {
++            params.check_nan = value;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_COMPLETION}).set_env("LLAMA_ARG_CHECK_NAN"));
+     add_opt(common_arg(
+         {"--override-kv"}, "KEY=TYPE:VALUE,...",
+         "advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.\n"
+diff --git a/common/common.h b/common/common.h
+index e5f4fb2af..43c6777a9 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -607,6 +607,7 @@ struct common_params {
+     bool no_kv_offload     = false; // disable KV offloading
+     bool warmup            = true;  // warmup run
+     bool check_tensors     = false; // validate tensor data
++    bool check_nan         = false; // check for NaN/Inf in logits and error out if detected
+     bool no_op_offload     = false; // globally disable offload host tensor operations to device
+     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
+     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
+diff --git a/tools/completion/completion.cpp b/tools/completion/completion.cpp
+index b5b5daf2a..18c52b05f 100644
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -664,6 +664,19 @@ int llama_completion(int argc, char ** argv) {
+ 
+         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
+ 
++            if (params.check_nan) {
++                const float * logits = llama_get_logits_ith(ctx, -1);
++                if (logits) {
++                    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++                    for (int32_t i = 0; i < n_vocab; ++i) {
++                        if (!std::isfinite(logits[i])) {
++                            LOG_ERR("\n%s: NaN or Inf detected in output logits\n", __func__);
++                            return 1;
++                        }
++                    }
++                }
++            }
++
+             const llama_token id = common_sampler_sample(smpl, ctx, -1);
+ 
+             common_sampler_accept(smpl, id, /* accept_grammar= */ true);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index d6be6561b..54f26fad2 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -69,6 +69,20 @@ static common_speculative_output_limits server_output_limits(const common_params
+     return result;
+ }
+ 
++static bool server_has_nan_logits(llama_context * ctx, int32_t idx) {
++    const float * logits = llama_get_logits_ith(ctx, idx);
++    if (!logits) {
++        return false;
++    }
++    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
++    for (int32_t i = 0; i < n_vocab; ++i) {
++        if (!std::isfinite(logits[i])) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
+ static std::vector<llama_token> server_accept_replay(
+         common_sampler * smpl,
+@@ -3698,6 +3712,11 @@ private:
+                     slot.release();
+                 } else if (ret == 0) {
+                     // done prompt, do sample and save h_state_prompt
++                    if (params_base.check_nan && server_has_nan_logits(ctx_tgt, -1)) {
++                        send_error(slot, "NaN or Inf detected in output logits", ERROR_TYPE_SERVER);
++                        slot.release();
++                        return;
++                    }
+                     slot.tts.sampled = common_sampler_sample(slot.smpl.get(), ctx_tgt, -1);
+                     common_sampler_accept(slot.smpl.get(), slot.tts.sampled, true);
+                     const float * h_embd = llama_get_embeddings_ith(ctx_tgt, -1);
+@@ -3740,6 +3759,11 @@ private:
+             slot.tts.stop = stop;
+ 
+             if (!stop) {
++                if (params_base.check_nan && server_has_nan_logits(ctx_tgt, -1)) {
++                    send_error(slot, "NaN or Inf detected in output logits", ERROR_TYPE_SERVER);
++                    slot.release();
++                    return;
++                }
+                 slot.tts.sampled = common_sampler_sample(slot.smpl.get(), ctx_tgt, -1);
+                 common_sampler_accept(slot.smpl.get(), slot.tts.sampled, true);
+             }
+@@ -4849,6 +4873,13 @@ private:
+             // shifted according to the current sub-batch
+             const int tok_idx = slot.i_batch - off;
+ 
++            if (params_base.check_nan && server_has_nan_logits(slot.ctx_tgt, tok_idx)) {
++                SLT_ERR(slot, "NaN or Inf detected in output logits at token %zu\n", slot.stats.n_gen);
++                send_error(slot, "NaN or Inf detected in output logits", ERROR_TYPE_SERVER);
++                slot.release();
++                return;
++            }
++
+             llama_token id;
+             {
+                 scoped_timer timer(t_sampl, n_sampl);
+@@ -4910,6 +4941,22 @@ private:
+ 
+             // verify and try to accept the draft
+             {
++                if (params_base.check_nan) {
++                    bool has_nan = false;
++                    for (int32_t idx : spec_i_batch) {
++                        if (server_has_nan_logits(slot.ctx_tgt, idx)) {
++                            has_nan = true;
++                            break;
++                        }
++                    }
++                    if (has_nan) {
++                        SLT_ERR(slot, "%s", "NaN or Inf detected in output logits during speculative verification\n");
++                        send_error(slot, "NaN or Inf detected in output logits", ERROR_TYPE_SERVER);
++                        slot.release();
++                        return;
++                    }
++                }
++
+                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+-- 
+2.56.1
+

@@ -1,0 +1,31 @@
+From 25275c5b9e933927f3ddccfa28f8c4608cd10be6 Mon Sep 17 00:00:00 2001
+From: Akarshan Biswas <akarshan.biswas@gmail.com>
+Date: Sat, 14 Nov 2026 12:20:53 +0530
+Subject: [PATCH 03/11] vulkan: enable Xe FA decode for GQA on Intel Xe1
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index d3f3a1db8..09c709911 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -9638,9 +9638,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     vk_pipeline pipeline = nullptr;
+ 
+     const uint32_t pv_ratio = uint32_t(neq2 / nev2);
+-    // On Xe1, 2-phase decode is under-parallelized. Generic FA decode is faster.
+     const bool is_decode = (neq1 <= 8 && pv_ratio <= 64);
+-    const bool xe_fa_supported_ratio = !(vk_dev->architecture == INTEL_XE1 && is_decode);
++    // On Xe1, 2-phase decode is faster for GQA (pv_ratio >= 8, or pv_ratio >= 4 at larger KV),
++    // while generic FA decode is faster for low ratio (MHA) or short KV.
++    const bool xe1_decode_opt = (pv_ratio >= 8) || (pv_ratio >= 4 && KV >= 2048);
++    const bool xe_fa_supported_ratio = (vk_dev->architecture != INTEL_XE1) || !is_decode || xe1_decode_opt ||
++                                       (getenv("GGML_VK_FORCE_XE_FA_DECODE") != nullptr);
+     bool xe_fa_opt = xe_fa_candidate && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill) && xe_fa_supported_ratio;
+     bool xe_fa_use_2phases = false;
+     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
+-- 
+2.56.1
+

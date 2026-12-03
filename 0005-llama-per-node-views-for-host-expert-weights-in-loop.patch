@@ -1,0 +1,79 @@
+From 73b0eec4f0e0781115a534f7833d38d8f3d5fdc7 Mon Sep 17 00:00:00 2001
+From: Akarshan Biswas <akarshan.biswas@gmail.com>
+Date: Tue, 24 Nov 2026 14:43:24 +0530
+Subject: [PATCH 05/11] llama : per-node views for host expert weights in loop
+ passes
+
+---
+ src/llama-context.cpp   |  6 ------
+ src/llama-graph.cpp     | 12 ++++++++++--
+ src/llama-moe-cache.cpp |  4 ++--
+ 3 files changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed38..28b4aa6eb 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3200,12 +3200,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         return false;
+     }
+ 
+-    // Later loop passes can select different experts from the same device copy.
+-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
+-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+-        return false;
+-    }
+-
+     const ggml_tensor * ids = node->src[2];
+     if (ggml_nelements(ids) == 0) {
+         return true;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index e14fd2a86..420d9fdd0 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1986,10 +1986,18 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+     ggml_tensor * x_s = get_input_scale(w);
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
++
++    // host expert weights need a per-node view so unrolled loop passes do not share device staging buffers
++    ggml_tensor * w_mm = w;
++    if (w->buffer && ggml_backend_buffer_is_host(w->buffer)) {
++        w_mm = ggml_view_tensor(ctx0, w);
++        w_mm->buffer = w->buffer;
++    }
++
+     // the experts in the MoE cache are selected by their slots
+     ggml_tensor * res = slots == nullptr ?
+-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
++        ggml_mul_mat_id_ext(ctx0, w_mm, cur_mm, ids, w_s, x_s) :
++        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w_mm, cur_mm, slots,
+             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
+             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index db30860ca..c264bcdda 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -818,7 +818,7 @@ struct llama_moe_cache::impl {
+     }
+ 
+     ggml_tensor * get_experts(const ggml_tensor * w) const {
+-        const auto it = bindings.find(w);
++        const auto it = bindings.find(w->view_src ? w->view_src : w);
+         return it != bindings.end() ? it->second.cached : nullptr;
+     }
+ 
+@@ -828,7 +828,7 @@ struct llama_moe_cache::impl {
+     }
+ 
+     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+-        const auto it = bindings.find(w);
++        const auto it = bindings.find(w->view_src ? w->view_src : w);
+         if (it == bindings.end()) {
+             return 0;
+         }
+-- 
+2.56.1
+

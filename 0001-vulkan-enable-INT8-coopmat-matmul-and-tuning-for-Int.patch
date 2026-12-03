@@ -1,0 +1,308 @@
+From da2b59c7d1a7e543cc6332eae521585ea695ae5a Mon Sep 17 00:00:00 2001
+From: Akarshan Biswas <akarshan.biswas@gmail.com>
+Date: Fri, 13 Nov 2026 14:38:28 +0530
+Subject: [PATCH 01/11] vulkan: enable INT8 coopmat matmul and tuning for Intel
+ Xe1
+
+Enable the KHR cooperative matrix path on Intel Xe1 (including discrete
+parts such as Arc A-series and non-Windows drivers) and add INT8 coopmat
+quantized matmul support for it, with several Xe1-specific tunings.
+
+Coopmat / INT8 support:
+- Report KHR coopmat support for all Xe1 devices, not just integrated
+  GPUs on the Intel proprietary Windows driver.
+- Add Xe1 to use_cm1_int so the Q*_q8_1 coopmat1 mmq pipelines (both
+  mul_mat and mul_mat_id) are created, and allow can_quantize_y in
+  mul_mat_id when coopmat_int_support is set.
+- Force subgroup size 8 for Xe1 coopmat pipelines, as required by the
+  INT8 coopmat shapes.
+- mul_mmq_cm1.comp: add VK_ARCH_INTEL_XE1, disable the magic-bias
+  accumulator trick, and use direct accumulator row mapping (row = e).
+
+Xe1 performance tuning:
+- Disable l_warptile on Xe1 (512 threads/large tile causes severe
+  occupancy loss and register spills); the m_warptile is much faster.
+- Default Xe1 back to the non-coopmat f16 matmul path in
+  ggml_vk_mul_mat_q_f16 and ggml_vk_get_mul_mat_mat_f16acc, and skip
+  prefer_f16_b for Xe1 in mul_mat_id so quantized weights use the INT8
+  path instead.
+- Enable Xe flash attention on all Xe1 (previously UMA only), but fall
+  back to the generic FA kernel for decode (neq1 <= 8), where the
+  2-phase Xe FA is under-parallelized.
+- Keep the SHMEM_STRIDE_PAD / APPLY_SLM_A_RESHAPE spec constants for all
+  Intel coopmat devices rather than only the Windows proprietary driver.
+
+Refactor / debug knobs:
+- Hoist coopmat_support into a local use_cm1_matmul in
+  ggml_vk_load_shaders and use it consistently in tile sizing, spec
+  constant lambdas and pipeline creation.
+- Add environment variables for experimentation:
+    GGML_VK_DISABLE_COOPMAT           disable KHR coopmat entirely
+    GGML_VK_DISABLE_XE_FA             disable the Xe flash attention path
+    GGML_VK_FORCE_XE1_COOPMAT_MATMUL  use coopmat f16 matmul on Xe1
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 81 ++++++++++---------
+ .../vulkan-shaders/mul_mmq_cm1.comp           |  9 ++-
+ 2 files changed, 52 insertions(+), 38 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index e80fb170d..cda0e3e5a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2124,11 +2124,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     uint32_t l_align, m_align, s_align;
+ 
+-    // RDNA3.5 preferred wave32 here
++    // RDNA3.5 preferred wave32 here, Xe1 requires subgroup size 8 for INT8 coopmat
+     const bool cm1_use_wave32 = device->vendor_id == VK_VENDOR_ID_AMD &&
+                                 device->subgroup_size_control &&
+                                 device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+-    const uint32_t cm1_sg = cm1_use_wave32 ? 32 : device->subgroup_size;
++    const uint32_t cm1_sg = (device->architecture == INTEL_XE1) ? 8 : (cm1_use_wave32 ? 32 : device->subgroup_size);
+ 
+     vk_pipeline wait_pipeline;
+     CompileTask claimed_task {};
+@@ -2138,6 +2138,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     // lock until we're done deciding what to compile.
+     std::unique_lock<std::mutex> compile_lock(device->compile_mutex);
+ 
++    const bool use_cm1_matmul = device->coopmat_support;
++
+     if (device->coopmat2) {
+         // spec constants and tile sizes for non-quant matmul/matmul_id
+         l_warptile = { 256, 128, 256, 64, 1 };
+@@ -2177,15 +2179,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         s_align =  32;
+     } else {
+         // Matrix cores require different warp group sizes
+-        const uint32_t tm_l = device->coopmat_support ? device->coopmat_m : 4;
+-        const uint32_t tm_m = device->coopmat_support ? device->coopmat_m : 4;
+-        const uint32_t tm_s = device->coopmat_support ? device->coopmat_m : 2;
+-        const uint32_t tn_l = device->coopmat_support ? device->coopmat_n : 4;
+-        const uint32_t tn_m = device->coopmat_support ? device->coopmat_n : 2;
+-        const uint32_t tn_s = device->coopmat_support ? device->coopmat_n : 2;
+-        const uint32_t tk_l = device->coopmat_support ? device->coopmat_k : 1;
+-        const uint32_t tk_m = device->coopmat_support ? device->coopmat_k : 1;
+-        const uint32_t tk_s = device->coopmat_support ? device->coopmat_k : 1;
++        const uint32_t tm_l = use_cm1_matmul ? device->coopmat_m : 4;
++        const uint32_t tm_m = use_cm1_matmul ? device->coopmat_m : 4;
++        const uint32_t tm_s = use_cm1_matmul ? device->coopmat_m : 2;
++        const uint32_t tn_l = use_cm1_matmul ? device->coopmat_n : 4;
++        const uint32_t tn_m = use_cm1_matmul ? device->coopmat_n : 2;
++        const uint32_t tn_s = use_cm1_matmul ? device->coopmat_n : 2;
++        const uint32_t tk_l = use_cm1_matmul ? device->coopmat_k : 1;
++        const uint32_t tk_m = use_cm1_matmul ? device->coopmat_k : 1;
++        const uint32_t tk_s = use_cm1_matmul ? device->coopmat_k : 1;
+ 
+         const uint32_t itm = device->coopmat_int_m;
+         const uint32_t itn = device->coopmat_int_n;
+@@ -2262,7 +2264,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         m_align =  64;
+         s_align =  32;
+ 
+-        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
++        if (device->vendor_id == VK_VENDOR_ID_INTEL && use_cm1_matmul) {
+             // Xe1/Xe2/Xe3 with coopmat enabled - warptile performance tuning
+             l_warptile = { 512, 128, 128, 16, mm_warp_8, 32, 2, tm_l, tn_l, tk_l, mm_warp_8 };
+             if (device->architecture == INTEL_XE1) {
+@@ -2277,7 +2279,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         }
+ 
+         const bool use_cm1_int = device->coopmat_int_support &&
+-                                 (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
++                                 (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4 || device->architecture == INTEL_XE1);
+ 
+         for (uint32_t i = 0; i < GGML_TYPE_COUNT; ++i) {
+             ggml_type t = (ggml_type)i;
+@@ -2575,21 +2577,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     }
+ #endif
+ 
+-    auto const &ggml_vk_mul_mm_spec = [&device](std::vector<uint32_t> spec, bool aligned) {
++    auto const &ggml_vk_mul_mm_spec = [&device, use_cm1_matmul](std::vector<uint32_t> spec, bool aligned) {
+         spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED
+-        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
+-            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
++        if (device->vendor_id == VK_VENDOR_ID_INTEL && use_cm1_matmul) {
+             spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0
+             spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true
+         }
+         return spec;
+     };
+ 
+-    auto const &ggml_vk_mul_mm_spec_quant = [&device](std::vector<uint32_t> spec, bool aligned, uint32_t type) {
++    auto const &ggml_vk_mul_mm_spec_quant = [&device, use_cm1_matmul](std::vector<uint32_t> spec, bool aligned, uint32_t type) {
+         spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED
+         spec.push_back(type);               // constantID=12: MmTypeA
+-        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
+-            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
++        if (device->vendor_id == VK_VENDOR_ID_INTEL && use_cm1_matmul) {
+             spec.push_back(0u);  // constantID=13: SHMEM_STRIDE_PAD = 0
+             spec.push_back(1u);  // constantID=14: APPLY_SLM_A_RESHAPE = true
+         }
+@@ -2889,7 +2889,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     } else
+ #endif  // defined(VK_NV_cooperative_matrix2) && defined(GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT)
+ #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+-    if (device->coopmat_support) {
++    if (use_cm1_matmul) {
+         spec_fn_t cm1_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
+ 
+         // Intel coopmat1 pins each pipeline's required subgroup size to its warptile WARP element.
+@@ -2994,7 +2994,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         }
+ #undef X_CM1
+ 
+-        if (device->coopmat_int_support && (rdna3 || rdna4)) {
++        if (device->coopmat_int_support && (rdna3 || rdna4 || device->architecture == INTEL_XE1)) {
+             cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_0_q8_1",   matmul_q4_0_q8_1_cm1_len,   matmul_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_1_q8_1",   matmul_q4_1_q8_1_cm1_len,   matmul_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
+             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_0_q8_1",   matmul_q5_0_q8_1_cm1_len,   matmul_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+@@ -3083,7 +3083,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F16, true, false}, tc_mmq_id, "matmul_id_subgroup_f8_e4m3_f16", matmul_id_subgroup_f8_e4m3_f16_cm1_len, matmul_id_subgroup_f8_e4m3_f16_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+         }
+ 
+-        if (device->coopmat_int_support && (rdna3 || rdna4)) {
++        if (device->coopmat_int_support && (rdna3 || rdna4 || device->architecture == INTEL_XE1)) {
+             cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_0_q8_1",   matmul_id_subgroup_q4_0_q8_1_cm1_len,   matmul_id_subgroup_q4_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+             cm1_create_mmq({GGML_TYPE_Q4_1,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q4_1_q8_1",   matmul_id_subgroup_q4_1_q8_1_cm1_len,   matmul_id_subgroup_q4_1_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int,   "matmul_id_subgroup_q5_0_q8_1",   matmul_id_subgroup_q5_0_q8_1_cm1_len,   matmul_id_subgroup_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+@@ -3337,7 +3337,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #undef FOR_EACH_LUT_TYPE_NONFP4
+ #undef FOR_EACH_LUT_FP4_TYPE
+     // BF16 fallback for coopmat devices without bf16 coopmat support
+-    if ((device->coopmat2 || device->coopmat_support)
++    if ((device->coopmat2 || use_cm1_matmul)
+ #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+         && !device->coopmat_bf16_support
+ #endif
+@@ -5677,9 +5677,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+                 device->mul_mat_id_s[i] = true;
+                 break;
+             case VK_VENDOR_ID_INTEL: {
+-                // Current Windows driver does not expose BF16 support.
+-                // We only want to use l_warptile if coopmat is available
+-                const bool use_l_warptile = (i == GGML_TYPE_BF16) ? (device->coopmat_bf16_support && device->coopmat_support) : device->coopmat_support;
++                // On Xe1, l_warptile (512 threads/large tile) causes severe occupancy loss and register spills.
++                // Keep mul_mat_l disabled on Xe1 to use the fast m_warptile (15+ TFLOPS).
++                const bool use_cm1_matmul = device->coopmat_support &&
++                                            (device->architecture != INTEL_XE1 || getenv("GGML_VK_FORCE_XE1_COOPMAT_MATMUL") != nullptr);
++                const bool use_l_warptile = (device->architecture == INTEL_XE1) ? false :
++                    ((i == GGML_TYPE_BF16) ? (device->coopmat_bf16_support && use_cm1_matmul) : use_cm1_matmul);
+                 device->mul_mat_l[i] = use_l_warptile;
+                 device->mul_mat_id_l[i] = use_l_warptile;
+                 device->mul_mat_m[i] = true;
+@@ -5761,9 +5764,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->dsl = device->device.createDescriptorSetLayout(descriptor_set_layout_create_info);
+ 
+ #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+-        device->xe_fa_support = device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
++        device->xe_fa_support = (getenv("GGML_VK_DISABLE_XE_FA") == nullptr) &&
++                                device->coopmat_support && device->properties.limits.maxComputeSharedMemorySize >= 48 * 1024 &&
+                                 device->workgroup_memory_explicit_layout && device->workgroup_memory_explicit_layout_16bit &&
+-                                ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && device->uma))) ||
++                                ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || device->architecture == INTEL_XE1)) ||
+                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
+ #endif
+ 
+@@ -7071,7 +7075,7 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
+     if (ctx->device->coopmat2) {
+         return prec_allows_f16;
+     }
+-    if (ctx->device->coopmat_support) {
++    if (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1) {
+         return ctx->device->fp16 && ctx->device->coopmat_acc_f16_support && prec_allows_f16;
+     }
+     return ctx->device->fp16 && prec_allows_f16;
+@@ -7451,7 +7455,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     // If src0 is BF16, try to use a BF16 x BF16 multiply
+     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
+ 
+-    const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
++    const bool is_coopmat = (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1) || ctx->device->coopmat2;
+     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
+     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
+@@ -8638,10 +8642,11 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context&
+ #else
+     const bool y_decode_vector_staging = false;
+ #endif
+-    const bool can_quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 &&
++    const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) && src1->type == GGML_TYPE_F32 &&
+                                 ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
+     // Intel coopmat1 matrix cores prefer f16 activations for quantized weights
+     const bool prefer_f16_b = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
++                              ctx->device->architecture != vk_device_architecture::INTEL_XE1 &&
+                               ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+                               ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+ 
+@@ -9620,7 +9625,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+ 
+     vk_pipeline pipeline = nullptr;
+ 
+-    bool xe_fa_opt = xe_fa_candidate && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill);
++    const uint32_t pv_ratio = uint32_t(neq2 / nev2);
++    // On Xe1, 2-phase decode is under-parallelized. Generic FA decode is faster.
++    const bool is_decode = (neq1 <= 8 && pv_ratio <= 64);
++    const bool xe_fa_supported_ratio = !(vk_dev->architecture == INTEL_XE1 && is_decode);
++    bool xe_fa_opt = xe_fa_candidate && !use_sparse && (!kv_rows || compact_kv || !xe_fa_rows_prefill) && xe_fa_supported_ratio;
+     bool xe_fa_use_2phases = false;
+     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
+     vk_pipeline xe_fa_pipeline = nullptr;
+@@ -9628,7 +9637,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     size_t size_p = 0;
+     size_t size_group_max = 0;
+     size_t size_decode_temp = 0;
+-    uint32_t pv_ratio = uint32_t(neq2 / nev2);
+     vk_xe_fa_tuning_params xe_fa_params {};
+ 
+     {
+@@ -18457,11 +18465,12 @@ bool ggml_vk_device_is_supported(const vk::PhysicalDevice & vkdev) {
+ }
+ 
+ bool ggml_vk_khr_cooperative_matrix_support(const vk::PhysicalDeviceProperties& props, const vk::PhysicalDeviceDriverProperties& driver_props, vk_device_architecture arch) {
++    if (getenv("GGML_VK_DISABLE_COOPMAT") != nullptr) {
++        return false;
++    }
+     switch (props.vendorID) {
+     case VK_VENDOR_ID_INTEL:
+-        // Only allowing Xe2/Xe3 GPU and integrated Xe GPUs at the moment since older hardware (ex. Arc A770) has performance regressions.
+-        return (arch == vk_device_architecture::INTEL_XE2) ||
+-            (arch == vk_device_architecture::INTEL_XE1 && props.deviceType == vk::PhysicalDeviceType::eIntegratedGpu && driver_props.driverID == vk::DriverId::eIntelProprietaryWindows);
++        return (arch == vk_device_architecture::INTEL_XE2) || (arch == vk_device_architecture::INTEL_XE1);
+     case VK_VENDOR_ID_AMD:
+         if (driver_props.driverID == vk::DriverId::eAmdProprietary || driver_props.driverID == vk::DriverId::eAmdOpenSource) {
+             // Workaround for AMD proprietary driver reporting support on all GPUs
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp
+index c2e149c3d..d240eef20 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp
+@@ -86,6 +86,7 @@ layout (constant_id = 10) const uint WARP = 32;
+ layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture (ggml-vulkan.cpp)
+ #define VK_ARCH_AMD_RDNA3 4u
+ #define VK_ARCH_AMD_RDNA4 5u
++#define VK_ARCH_INTEL_XE1 6u
+ 
+ #define BK 32
+ #ifdef MUL_MAT_ID
+@@ -127,10 +128,14 @@ const uint CM_ELEMS = (TM * TN) / WARP;
+ #define ACC_BIAS_BITS 0x4B400000
+ #define ACC_BIAS_F    12582912.0f
+ // wave32: the bias measured faster on RDNA3 for all tested models, but slower on RDNA4 for MoE models
+-#define USE_MAGIC_BIAS (WARP != 32 || DEVICE_ARCH == VK_ARCH_AMD_RDNA3)
++// Xe1: magic bias is disabled
++#define USE_MAGIC_BIAS ((WARP != 32 || DEVICE_ARCH == VK_ARCH_AMD_RDNA3) && DEVICE_ARCH != VK_ARCH_INTEL_XE1)
+ 
+-// Accumulator row for element e: RDNA4 blocked, RDNA3/3.5 interleaved.
++// Accumulator row for element e: RDNA4 blocked, RDNA3/3.5 interleaved, Xe1 direct.
+ uint cm_elem_row(uint e) {
++    if (DEVICE_ARCH == VK_ARCH_INTEL_XE1) {
++        return e;
++    }
+     const uint row_half = gl_SubgroupInvocationID / TN;
+     return (DEVICE_ARCH == VK_ARCH_AMD_RDNA4) ? (e + row_half * CM_ELEMS) : (row_half + 2u * e);
+ }
+-- 
+2.56.1
+
